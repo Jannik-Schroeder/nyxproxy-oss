@@ -3,7 +3,7 @@ package version
 // Version information
 var (
 	// Version holds the current version number
-	Version = "0.1.0"
+	Version = "1.4.2"
 
 	// Commit holds the current git commit hash
 	Commit = "unknown"
