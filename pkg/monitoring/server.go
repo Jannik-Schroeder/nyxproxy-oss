@@ -22,17 +22,10 @@ type Server struct {
 
 // New creates a new monitoring server
 func New(cfg *config.ProxyConfig, m *metrics.Metrics, version string) *Server {
-	return &Server{
+	s := &Server{
 		config:  cfg,
 		metrics: m,
 		version: version,
-	}
-}
-
-// Start starts the monitoring server
-func (s *Server) Start() error {
-	if !s.config.Monitoring.Enabled {
-		return nil
 	}
 
 	mux := http.NewServeMux()
@@ -55,7 +48,14 @@ func (s *Server) Start() error {
 		WriteTimeout: 10 * time.Second,
 	}
 
-	log.Printf("Starting monitoring server on %s", addr)
+	return s
+}
+
+func (s *Server) Start() error {
+	if !s.config.Monitoring.Enabled {
+		return nil
+	}
+	log.Printf("Starting monitoring server on %s", s.server.Addr)
 
 	return s.server.ListenAndServe()
 }

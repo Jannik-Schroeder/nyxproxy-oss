@@ -11,6 +11,7 @@ type Metrics struct {
 	startTime         time.Time
 	activeConnections int64
 	totalConnections  int64
+	totalRequests     int64
 	bytesSent         int64
 	bytesReceived     int64
 	interfaceName     string
@@ -39,6 +40,12 @@ func (m *Metrics) ConnectionEnded() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.activeConnections--
+}
+
+func (m *Metrics) RequestStarted() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.totalRequests++
 }
 
 // AddBytesSent adds to the bytes sent counter
@@ -78,7 +85,7 @@ func (m *Metrics) GetStats() Stats {
 		Uptime:            time.Since(m.startTime).String(),
 		ActiveConnections: m.activeConnections,
 		TotalConnections:  m.totalConnections,
-		TotalRequests:     m.totalConnections, // Alias for compatibility with docs
+		TotalRequests:     m.totalRequests,
 		BytesSent:         m.bytesSent,
 		BytesReceived:     m.bytesReceived,
 		Interface:         m.interfaceName,

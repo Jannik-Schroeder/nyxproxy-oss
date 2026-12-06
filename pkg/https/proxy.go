@@ -3,24 +3,22 @@ package https
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
-	"math/rand"
 	"net"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
-
-	"encoding/base64"
+	"sync/atomic"
 
 	"github.com/jannik-schroeder/nyxproxy-oss/internal/config"
+	"github.com/jannik-schroeder/nyxproxy-oss/pkg/metrics"
 	"github.com/jannik-schroeder/nyxproxy-oss/pkg/network"
 )
 
-var ipv6Manager *network.IPv6Manager
+var ipv6Manager atomic.Pointer[network.IPv6Manager]
 
 // sensitiveHeaders contains all headers that should be removed for privacy
 var sensitiveHeaders = []string{
@@ -71,92 +69,34 @@ func sanitizeHeaders(headers http.Header) http.Header {
 type Proxy struct {
 	config     *config.ProxyConfig
 	httpServer *http.Server
-	resolver   *net.Resolver
-	localAddr  net.IP // Local address for outbound connections
+	outbound   *network.Outbound
+	metrics    *metrics.Metrics
 }
 
-// NewProxy creates a new HTTPS proxy server
 func NewProxy(cfg *config.ProxyConfig) (*Proxy, error) {
-	rand.Seed(time.Now().UnixNano())
-
-	protocol := cfg.GetProxyProtocol()
-
-	// Initialize IPv6 Manager if rotating IPv6 is enabled
-	if cfg.Network.RotateIPv6 && cfg.Network.IPv6Subnet != "" {
-		var err error
-		ipv6Manager, err = network.NewIPv6Manager(
-			cfg.Network.InterfaceName,
-			cfg.Network.IPv6Subnet,
-			cfg.Network.IPv6PoolSize,
-			cfg.Network.IPv6MaxUsage,
-			cfg.Network.IPv6MaxAge,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create IPv6 manager: %v", err)
-		}
-		fmt.Printf("IPv6 rotation enabled for subnet: %s\n", cfg.Network.IPv6Subnet)
-	}
-
-	// Get local address for outbound connections
-	localAddr, err := network.GetOutboundIP(cfg.Network.InterfaceName, protocol)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get outbound IP: %v", err)
-	}
-
-	// Create proxy instance
-	proxy := &Proxy{
-		config:    cfg,
-		localAddr: localAddr,
-		resolver:  &net.Resolver{},
-	}
-
-	// Configure HTTP server
-	proxy.httpServer = &http.Server{
-		Addr:    net.JoinHostPort(cfg.GetListenAddress(), strconv.Itoa(cfg.GetListenPort())),
-		Handler: proxy,
-	}
-
-	return proxy, nil
+	return NewProxyWithMetrics(cfg, metrics.New(cfg.Network.InterfaceName))
 }
 
-// resolveHost resolves a hostname to an IP address based on the configured protocol
-func (p *Proxy) resolveHost(ctx context.Context, host string) (string, error) {
-	protocol := p.config.GetProxyProtocol()
-
-	// If it's already an IP, only validate for outbound connections
-	if ip := net.ParseIP(host); ip != nil {
-		// Allow any IP version for the proxy itself
-		if host == p.config.GetListenAddress() {
-			return host, nil
-		}
-		// For outbound connections, enforce IP version
-		isIPv6 := ip.To4() == nil
-		if (protocol == 6) != isIPv6 {
-			return "", fmt.Errorf("outbound IP version mismatch: got %s but want IPv%d", host, protocol)
-		}
-		return host, nil
-	}
-
-	// Lookup IP addresses
-	addrs, err := p.resolver.LookupIPAddr(ctx, host)
+func NewProxyWithMetrics(cfg *config.ProxyConfig, m *metrics.Metrics) (*Proxy, error) {
+	out, err := network.NewOutbound(cfg.Network)
 	if err != nil {
-		return "", fmt.Errorf("DNS lookup failed for %s: %v", host, err)
+		return nil, err
 	}
-
-	// Filter addresses based on protocol for outbound connections
-	var matchingIPs []net.IP
-	for _, addr := range addrs {
-		isIPv6 := addr.IP.To4() == nil
-		if (protocol == 6) == isIPv6 {
-			matchingIPs = append(matchingIPs, addr.IP)
-		}
+	p := &Proxy{config: cfg, outbound: out, metrics: m}
+	p.httpServer = &http.Server{
+		Addr:    net.JoinHostPort(cfg.GetListenAddress(), strconv.Itoa(cfg.GetListenPort())),
+		Handler: p,
 	}
+	ipv6Manager.Store(out.Pool)
+	return p, nil
+}
 
-	if len(matchingIPs) == 0 {
-		return "", fmt.Errorf("no IPv%d addresses found for %s", protocol, host)
+func (p *Proxy) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := p.outbound.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
 	}
-
-	return matchingIPs[0].String(), nil
+	return p.metrics.Upstream(conn), nil
 }
 
 // checkAuth verifies the proxy authentication
@@ -198,6 +138,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p.metrics.RequestStarted()
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r)
 	} else {
@@ -357,52 +298,19 @@ func (sc *simpleConn) LocalAddr() net.Addr {
 func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	p.debugLog(2, "Handling HTTP request: %s %s", r.Method, r.URL)
 
-	if !strings.HasPrefix(r.URL.String(), "http://") && !strings.HasPrefix(r.URL.String(), "https://") {
-		r.URL, _ = url.Parse("http://" + r.Host + r.URL.String())
+	outReq := r.Clone(r.Context())
+	outReq.RequestURI = ""
+	if !outReq.URL.IsAbs() {
+		outReq.URL.Scheme = "http"
+		outReq.URL.Host = r.Host
 	}
-
-	localIP, err := p.getNextLocalAddr()
-	if err != nil {
-		p.debugLog(1, "Failed to get local IP: %v", err)
-		http.Error(w, "Failed to get local IP", http.StatusInternalServerError)
-		return
-	}
-
-	p.debugLog(2, "Using local IP: %s", localIP)
-
-	outReq := &http.Request{
-		Method:        r.Method,
-		URL:           r.URL,
-		Proto:         "HTTP/1.1",
-		ProtoMajor:    1,
-		ProtoMinor:    1,
-		Header:        sanitizeHeaders(r.Header),
-		Body:          r.Body,
-		ContentLength: r.ContentLength,
-	}
-
+	outReq.Header = sanitizeHeaders(r.Header)
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dialer := &net.Dialer{
-				LocalAddr: &net.TCPAddr{IP: localIP},
-				Timeout:   30 * time.Second,
-			}
-
-			if p.config.GetProxyProtocol() == 6 {
-				network = "tcp6"
-			} else {
-				network = "tcp4"
-			}
-
-			p.debugLog(2, "Dialing: %s %s", network, addr)
-			return dialer.DialContext(ctx, network, addr)
-		},
+		DialContext:        p.dial,
 		DisableKeepAlives:  true,
 		DisableCompression: true,
-		MaxIdleConns:       -1,
 	}
-
-	resp, err := (&http.Client{Transport: transport}).Do(outReq)
+	resp, err := transport.RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -421,58 +329,36 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	p.debugLog(2, "Handling CONNECT request: %s", r.Host)
 
-	protocol := p.config.GetProxyProtocol()
-
-	host, port, err := net.SplitHostPort(r.Host)
+	targetConn, err := p.dial(r.Context(), "tcp", r.Host)
 	if err != nil {
-		http.Error(w, "Invalid host", http.StatusBadGateway)
-		return
-	}
-
-	localIP, err := p.getNextLocalAddr()
-	if err != nil {
-		p.debugLog(1, "Failed to get local IP: %v", err)
-		http.Error(w, "Failed to get local IP", http.StatusInternalServerError)
-		return
-	}
-
-	p.debugLog(2, "Using local IP: %s", localIP)
-
-	network := "tcp4"
-	if protocol == 6 {
-		network = "tcp6"
-	}
-
-	targetConn, err := (&net.Dialer{
-		LocalAddr: &net.TCPAddr{IP: localIP},
-		Timeout:   30 * time.Second,
-	}).Dial(network, net.JoinHostPort(host, port))
-
-	if err != nil {
-		p.debugLog(1, "Failed to connect to %s using %s from %s: %v", r.Host, network, localIP, err)
+		p.debugLog(1, "Failed to connect to %s: %v", r.Host, err)
 		http.Error(w, "Failed to connect", http.StatusBadGateway)
 		return
 	}
 	defer targetConn.Close()
 
-	w.WriteHeader(http.StatusOK)
-
-	clientConn, _, err := w.(http.Hijacker).Hijack()
+	clientConn, buffered, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		http.Error(w, "Failed to hijack", http.StatusInternalServerError)
 		return
 	}
 	defer clientConn.Close()
+	if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+	if err := buffered.Flush(); err != nil {
+		return
+	}
 
 	done := make(chan bool, 2)
 	go func() {
-		io.Copy(targetConn, clientConn)
-		targetConn.(*net.TCPConn).CloseWrite()
+		io.Copy(targetConn, buffered.Reader)
+		targetConn.(interface{ CloseWrite() error }).CloseWrite()
 		done <- true
 	}()
 	go func() {
 		io.Copy(clientConn, targetConn)
-		clientConn.(*net.TCPConn).CloseWrite()
+		clientConn.(interface{ CloseWrite() error }).CloseWrite()
 		done <- true
 	}()
 
@@ -482,47 +368,26 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 // Start starts the HTTPS proxy server
 func (p *Proxy) Start() error {
-	addr := fmt.Sprintf("%s:%d", p.config.GetListenAddress(), p.config.GetListenPort())
-	p.debugLog(1, "Starting https proxy on %s (Protocol: IPv%d)", addr, p.config.GetProxyProtocol())
-
-	return p.httpServer.ListenAndServe()
+	listener, err := net.Listen("tcp", p.httpServer.Addr)
+	if err != nil {
+		return err
+	}
+	return p.Serve(listener)
 }
 
-// Stop gracefully stops the HTTPS proxy server
+func (p *Proxy) Serve(listener net.Listener) error {
+	return p.httpServer.Serve(metrics.ClientListener{Listener: listener, Metrics: p.metrics})
+}
+
 func (p *Proxy) Stop() error {
-	return p.httpServer.Close()
-}
-
-// GetIPv6Manager returns the IPv6 manager if it exists
-func GetIPv6Manager() *network.IPv6Manager {
-	return ipv6Manager
-}
-
-// getRandomIPv6 generates a random IPv6 address within the /64 subnet
-func getRandomIPv6(baseIP net.IP) net.IP {
-	ip := make(net.IP, len(baseIP))
-	copy(ip, baseIP)
-	for i := 8; i < 16; i++ {
-		ip[i] = byte(rand.Intn(256))
+	err := p.httpServer.Close()
+	if p.outbound.Pool != nil {
+		p.outbound.Pool.Stop()
 	}
-	if ip[15] == 1 { // Avoid ::1
-		ip[15] = 2
-	}
-	return ip
+	return err
 }
 
-// getNextLocalAddr returns the next IPv6 address to use
-func (p *Proxy) getNextLocalAddr() (net.IP, error) {
-	protocol := p.config.GetProxyProtocol()
-
-	// If IPv6 rotation is enabled and we have an IPv6 manager, use rotating IPs
-	if protocol == 6 && p.config.Network.RotateIPv6 && ipv6Manager != nil {
-		return ipv6Manager.GetRandomIPv6()
-	}
-
-	// Otherwise use the static interface IP
-	return network.GetOutboundIP(p.config.Network.InterfaceName, protocol)
-}
+func GetIPv6Manager() *network.IPv6Manager { return ipv6Manager.Load() }
 
 // isTextData checks if the data appears to be text
 func isTextData(data []byte) bool {

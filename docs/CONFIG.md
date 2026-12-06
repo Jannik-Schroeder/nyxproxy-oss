@@ -170,7 +170,7 @@ network:
 
 Enable IPv6 for outgoing connections.
 
-**Note**: At least one of IPv4 or IPv6 must be enabled.
+**Note**: At least one IP family must be enabled. With both enabled, NyxProxy uses the matching family for IP literals. For hostnames it tries IPv4 first, then IPv6 if the IPv4 connection fails.
 
 **Example**:
 ```yaml

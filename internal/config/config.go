@@ -95,8 +95,9 @@ func (c *ProxyConfig) GetDebugLevel() int {
 	return c.Logging.DebugLevel
 }
 
+// GetProxyProtocol returns the preferred family for legacy callers.
+// The outbound dialer uses both network flags to select and retry families.
 func (c *ProxyConfig) GetProxyProtocol() int {
-	// Determine protocol based on enabled flags
 	if c.Network.IPv6Enabled && !c.Network.IPv4Enabled {
 		return 6
 	}
