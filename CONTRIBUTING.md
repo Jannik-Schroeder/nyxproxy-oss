@@ -81,7 +81,7 @@ Feature requests are welcome! Please:
 
 ### Prerequisites
 
-- Go 1.21 or later
+- Go 1.26 or later
 - Linux environment (or WSL on Windows)
 - Git
 

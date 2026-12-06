@@ -3,117 +3,35 @@ package socks5
 import (
 	"context"
 	"fmt"
-	"log"
-	"math/rand"
 	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/armon/go-socks5"
 	"github.com/jannik-schroeder/nyxproxy-oss/internal/config"
+	"github.com/jannik-schroeder/nyxproxy-oss/pkg/metrics"
 	"github.com/jannik-schroeder/nyxproxy-oss/pkg/network"
 )
 
-var ipv6Manager *network.IPv6Manager
+var ipv6Manager atomic.Pointer[network.IPv6Manager]
 
-// Proxy represents a SOCKS5 proxy server
 type Proxy struct {
-	config    *config.ProxyConfig
-	server    *socks5.Server
-	localAddr net.IP
-	resolver  *net.Resolver
+	config   *config.ProxyConfig
+	server   *socks5.Server
+	outbound *network.Outbound
+	metrics  *metrics.Metrics
+	mu       sync.Mutex
+	listener net.Listener
+	stopped  bool
 }
 
-// customResolver implements the socks5.NameResolver interface
-type customResolver struct {
-	resolver *net.Resolver
-	protocol int
-}
+// Leave hostnames intact for the family-specific dialer so it can try both families.
+type dialResolver struct{}
 
-func (r *customResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
-	// If it's already an IP, convert to IPv6 if needed
-	if ip := net.ParseIP(name); ip != nil {
-		if r.protocol == 6 {
-			if ip.To4() != nil {
-				mapped := make(net.IP, 16)
-				mapped[10] = 0xff
-				mapped[11] = 0xff
-				copy(mapped[12:], ip.To4())
-				return ctx, mapped, nil
-			}
-			return ctx, ip, nil
-		}
-		if ip.To4() != nil {
-			return ctx, ip, nil
-		}
-		return ctx, nil, fmt.Errorf("IPv6 address not allowed in IPv4 mode: %s", name)
-	}
-
-	// Resolve using our protocol-specific resolver
-	addrs, err := r.resolver.LookupIPAddr(ctx, name)
-	if err != nil {
-		return ctx, nil, fmt.Errorf("DNS lookup failed for %s: %v", name, err)
-	}
-
-	if r.protocol == 6 {
-		// Try native IPv6 first
-		for _, addr := range addrs {
-			if addr.IP.To4() == nil {
-				return ctx, addr.IP, nil
-			}
-		}
-		// Fall back to IPv4 mapped to IPv6
-		for _, addr := range addrs {
-			if addr.IP.To4() != nil {
-				mapped := make(net.IP, 16)
-				mapped[10] = 0xff
-				mapped[11] = 0xff
-				copy(mapped[12:], addr.IP.To4())
-				return ctx, mapped, nil
-			}
-		}
-	} else {
-		// IPv4 mode
-		for _, addr := range addrs {
-			if addr.IP.To4() != nil {
-				return ctx, addr.IP, nil
-			}
-		}
-	}
-
-	return ctx, nil, fmt.Errorf("no suitable IP addresses found for %s", name)
-}
-
-// debugLog prints debug messages based on debug level
-func (p *Proxy) debugLog(level int, format string, args ...interface{}) {
-	if p.config.GetDebugLevel() >= level {
-		log.Printf(format, args...)
-	}
-}
-
-// getRandomIPv6 generates a random IPv6 address within the /64 subnet
-func getRandomIPv6(baseIP net.IP) net.IP {
-	ip := make(net.IP, len(baseIP))
-	copy(ip, baseIP)
-	for i := 8; i < 16; i++ {
-		ip[i] = byte(rand.Intn(256))
-	}
-	if ip[15] == 1 { // Avoid ::1
-		ip[15] = 2
-	}
-	return ip
-}
-
-// getNextLocalAddr returns the next IPv6 address to use
-func (p *Proxy) getNextLocalAddr() (net.IP, error) {
-	protocol := p.config.GetProxyProtocol()
-
-	// If IPv6 rotation is enabled and we have an IPv6 manager, use rotating IPs
-	if protocol == 6 && p.config.Network.RotateIPv6 && ipv6Manager != nil {
-		return ipv6Manager.GetRandomIPv6()
-	}
-
-	// Otherwise use the static interface IP
-	return network.GetOutboundIP(p.config.Network.InterfaceName, protocol)
+func (dialResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
+	return ctx, nil, nil
 }
 
 // createResolver creates a protocol-specific DNS resolver
@@ -122,7 +40,7 @@ func createResolver(localAddr net.IP, protocol int) *net.Resolver {
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			var dnsServers []string
-			dnsNetwork := "udp6"
+			dnsNetwork := network + "6"
 			if protocol == 6 {
 				dnsServers = []string{
 					"[2001:4860:4860::8888]:53", // Google
@@ -130,7 +48,7 @@ func createResolver(localAddr net.IP, protocol int) *net.Resolver {
 					"[2620:fe::fe]:53",          // Quad9
 				}
 			} else {
-				dnsNetwork = "udp4"
+				dnsNetwork = network + "4"
 				dnsServers = []string{
 					"8.8.8.8:53", // Google
 					"1.1.1.1:53", // Cloudflare
@@ -138,11 +56,13 @@ func createResolver(localAddr net.IP, protocol int) *net.Resolver {
 				}
 			}
 
-			dialer := &net.Dialer{
-				LocalAddr: &net.UDPAddr{IP: localAddr},
-				Timeout:   5 * time.Second,
-			}
+			dialer := &net.Dialer{Timeout: 5 * time.Second}
 
+			if network == "tcp" {
+				dialer.LocalAddr = &net.TCPAddr{IP: localAddr}
+			} else {
+				dialer.LocalAddr = &net.UDPAddr{IP: localAddr}
+			}
 			for _, dns := range dnsServers {
 				conn, err := dialer.DialContext(ctx, dnsNetwork, dns)
 				if err == nil {
@@ -156,37 +76,16 @@ func createResolver(localAddr net.IP, protocol int) *net.Resolver {
 
 // NewProxy creates a new SOCKS5 proxy server
 func NewProxy(cfg *config.ProxyConfig) (*Proxy, error) {
-	rand.Seed(time.Now().UnixNano())
+	return NewProxyWithMetrics(cfg, metrics.New(cfg.Network.InterfaceName))
+}
 
-	protocol := cfg.GetProxyProtocol()
-
-	// Initialize IPv6 Manager if rotating IPv6 is enabled
-	if cfg.Network.RotateIPv6 && cfg.Network.IPv6Subnet != "" {
-		var err error
-		ipv6Manager, err = network.NewIPv6Manager(
-			cfg.Network.InterfaceName,
-			cfg.Network.IPv6Subnet,
-			cfg.Network.IPv6PoolSize,
-			cfg.Network.IPv6MaxUsage,
-			cfg.Network.IPv6MaxAge,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create IPv6 manager: %v", err)
-		}
-		log.Printf("IPv6 rotation enabled for subnet: %s", cfg.Network.IPv6Subnet)
-	}
-
-	localAddr, err := network.GetOutboundIP(cfg.Network.InterfaceName, protocol)
+func NewProxyWithMetrics(cfg *config.ProxyConfig, m *metrics.Metrics) (*Proxy, error) {
+	out, err := network.NewOutbound(cfg.Network)
 	if err != nil {
-		return nil, fmt.Errorf("failed to determine outbound IP: %v", err)
+		return nil, err
 	}
-
-	proxy := &Proxy{
-		config:    cfg,
-		localAddr: localAddr,
-		resolver:  createResolver(localAddr, protocol),
-	}
-
+	out.ResolverFor = createResolver
+	proxy := &Proxy{config: cfg, outbound: out, metrics: m}
 	// Create credentials checker
 	creds := socks5.StaticCredentials{
 		cfg.GetUsername(): cfg.GetPassword(),
@@ -197,88 +96,64 @@ func NewProxy(cfg *config.ProxyConfig) (*Proxy, error) {
 	conf := &socks5.Config{
 		AuthMethods: []socks5.Authenticator{auth},
 		Credentials: creds,
-		Resolver: &customResolver{
-			resolver: proxy.resolver,
-			protocol: protocol,
-		},
+		Resolver:    dialResolver{},
 		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			localIP, err := proxy.getNextLocalAddr()
+			m.RequestStarted()
+			conn, err := out.DialContext(ctx, network, addr)
 			if err != nil {
-				return nil, fmt.Errorf("failed to get local IP: %v", err)
+				return nil, err
 			}
-
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("failed to split address: %v", err)
-			}
-
-			// Use our custom resolver to get the right IP version
-			resolver := &customResolver{
-				resolver: proxy.resolver,
-				protocol: protocol,
-			}
-			ctx, resolvedIP, err := resolver.Resolve(ctx, host)
-			if err != nil {
-				return nil, fmt.Errorf("failed to resolve host %s: %v", host, err)
-			}
-
-			// For IPv6 mode, ensure we have a valid IPv6 address
-			if protocol == 6 && resolvedIP.To4() != nil {
-				// Create IPv4-mapped IPv6 address
-				mapped := make(net.IP, 16)
-				mapped[10] = 0xff
-				mapped[11] = 0xff
-				copy(mapped[12:], resolvedIP.To4())
-				resolvedIP = mapped
-				proxy.debugLog(2, "Mapped IPv4 address to IPv6: %s", resolvedIP.String())
-			}
-
-			targetAddr := net.JoinHostPort(resolvedIP.String(), port)
-			proxy.debugLog(2, "Using local IP: %s for connection to %s (resolved to %s)", localIP, addr, targetAddr)
-
-			dialer := &net.Dialer{
-				LocalAddr: &net.TCPAddr{IP: localIP},
-				Timeout:   30 * time.Second,
-			}
-
-			// Always use the protocol specified in config
-			dialNetwork := "tcp4"
-			if protocol == 6 {
-				dialNetwork = "tcp6"
-			}
-
-			return dialer.DialContext(ctx, dialNetwork, targetAddr)
+			return m.Upstream(conn), nil
 		},
 	}
 
 	server, err := socks5.New(conf)
 	if err != nil {
+		if out.Pool != nil {
+			out.Pool.Stop()
+		}
 		return nil, fmt.Errorf("failed to create SOCKS5 server: %v", err)
 	}
 
+	ipv6Manager.Store(out.Pool)
 	proxy.server = server
 	return proxy, nil
 }
 
 // Start starts the SOCKS5 proxy server
 func (p *Proxy) Start() error {
-	addr := fmt.Sprintf("%s:%d", p.config.GetListenAddress(), p.config.GetListenPort())
-	p.debugLog(1, "Starting socks5 proxy on %s (Protocol: IPv%d)", addr, p.config.GetProxyProtocol())
-
-	listener, err := net.Listen("tcp", addr)
+	addr := net.JoinHostPort(p.config.GetListenAddress(), strconv.Itoa(p.config.GetListenPort()))
+	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("failed to create listener: %v", err)
+		return err
 	}
-
-	return p.server.Serve(listener)
+	return p.Serve(l)
 }
 
-// Stop stops the SOCKS5 proxy server
+func (p *Proxy) Serve(l net.Listener) error {
+	defer l.Close()
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return net.ErrClosed
+	}
+	p.listener = l
+	p.mu.Unlock()
+	return p.server.Serve(metrics.ClientListener{Listener: l, Metrics: p.metrics})
+}
+
 func (p *Proxy) Stop() error {
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopped = true
+	var err error
+	if p.listener != nil {
+		err = p.listener.Close()
+	}
+	if p.outbound.Pool != nil {
+		p.outbound.Pool.Stop()
+	}
+	return err
 }
 
-// GetIPv6Manager returns the IPv6 manager if it exists
-func GetIPv6Manager() *network.IPv6Manager {
-	return ipv6Manager
-}
+func GetIPv6Manager() *network.IPv6Manager { return ipv6Manager.Load() }

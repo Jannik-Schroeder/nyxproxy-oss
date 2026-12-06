@@ -7,7 +7,7 @@ NyxProxy-OSS includes built-in monitoring capabilities through HTTP endpoints. T
 The monitoring server provides three main endpoints:
 
 - `/health` - Health check and uptime
-- `/stats` - Runtime statistics (some counters may be 0)
+- `/stats` - Runtime statistics
 - `/config` - Current configuration (sanitized)
 
 ## Enabling Monitoring
@@ -85,16 +85,16 @@ curl http://localhost:9090/stats
 
 **Response Fields**:
 - `uptime` - How long the proxy has been running
-- `active_connections` - Currently active proxy connections
-- `total_connections` - Total connections since startup
-- `total_requests` - Alias for total connections (compatibility field)
-- `bytes_sent` - Total bytes sent through the proxy
-- `bytes_received` - Total bytes received through the proxy
+- `active_connections` - Currently open client TCP connections, including idle keep-alive connections
+- `total_connections` - Client TCP connections accepted since startup, including failed authentication
+- `total_requests` - Authenticated HTTP requests (including CONNECT) or SOCKS5 CONNECT attempts
+- `bytes_sent` - Bytes written to target sockets, including upstream HTTP headers or tunneled TLS data
+- `bytes_received` - Bytes read from target sockets
 - `interface` - Network interface being used (or "auto-detect")
 - `ip_pool_size` - Current IPv6 pool size (0 if rotation disabled)
 - `ips_rotated` - Total number of IPv6 addresses rotated (0 if rotation disabled)
 
-**Note**: Connection and byte counters are not fully instrumented yet and may remain `0` even while the proxy is handling traffic.
+An HTTP keep-alive connection can carry several requests. A CONNECT or SOCKS5 tunnel counts as one request for its entire lifetime.
 
 **Use Cases**:
 - Performance monitoring
